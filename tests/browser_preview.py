@@ -39,6 +39,7 @@ class Handler(BaseHTTPRequestHandler):
         data=json.loads(self.rfile.read(int(self.headers.get('Content-Length','0'))))
         if self.headers.get('X-CO2-Request')!='1':return self.respond({'error':'Missing header'},403)
         if self.path=='/api/settings':
+            if self.headers.get('X-CO2-Revision')!=str(settings['_revision']):return self.respond({'error':'Settings changed elsewhere'},409)
             if data.get('led_night',settings['led_night'])>data.get('led_day',settings['led_day']):return self.respond({'error':'night brightness <= day brightness'},400)
             settings.update(data);state['led_enabled']=settings['led_enabled'];settings['_revision']+=1;self.respond({'ok':True,'reboot':False,'revision':settings['_revision']})
         elif self.path=='/api/action':

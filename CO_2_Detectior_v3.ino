@@ -618,6 +618,34 @@ void update_display(uint32_t now) {
   for (uint8_t row=0;row<8;++row) if (memcmp(old_buffer+row*128,display.getBufferPtr()+row*128,128)) display.updateDisplayArea(0,row,16,1);
 }
 
+bool reboot_pending=false;
+uint32_t reboot_ms=0;
+void schedule_reboot() { reboot_pending=true; reboot_ms=millis(); }
+bool reboot_due() {
+  // A command may have scheduled the reboot after platform_loop sampled time.
+  return reboot_pending && elapsed(millis(),reboot_ms,1500);
+}
+
+void apply_runtime_settings(const Settings& previous) {
+#ifndef CO2_HOST_TEST
+  if (previous.wifi_tx_dbm!=cfg.wifi_tx_dbm && WiFi.getMode()!=WIFI_OFF) WiFi.setTxPower(static_cast<wifi_power_t>(lroundf(cfg.wifi_tx_dbm*4)));
+#endif
+  preview_led_brightness=preview_oled_brightness=-1;
+  led.band=-1; light.pending=false; previous_contrast=-1; display_dirty=true;
+  if (previous.alarm_ppm!=cfg.alarm_ppm || previous.alarm_seconds!=cfg.alarm_seconds ||
+      previous.co2_hysteresis!=cfg.co2_hysteresis) {
+    analysis.alarm_pending=analysis.alarm=false;
+  }
+  if (previous.vent_target!=cfg.vent_target) analysis.vent_pending=false;
+  const bool sensor_changed=previous.eco!=cfg.eco || previous.sensor_override!=cfg.sensor_override || previous.asc!=cfg.asc ||
+    previous.temperature_offset!=cfg.temperature_offset || previous.altitude!=cfg.altitude || previous.pressure_pa!=cfg.pressure_pa;
+  if (sensor_changed) { sensor.valid=false; sensor.phase=SensorPhase::retry; sensor.phase_ms=millis()-SENSOR_RETRY_MS; }
+  if (previous.wifi_enabled!=cfg.wifi_enabled || strcmp(previous.ssid,cfg.ssid) || strcmp(previous.wifi_password,cfg.wifi_password) || previous.homekit!=cfg.homekit ||
+      strcmp(previous.timezone,cfg.timezone) || previous.mqtt_enabled!=cfg.mqtt_enabled || strcmp(previous.mqtt_host,cfg.mqtt_host) ||
+      strcmp(previous.mqtt_user,cfg.mqtt_user) || strcmp(previous.mqtt_password,cfg.mqtt_password) || previous.mqtt_port!=cfg.mqtt_port) schedule_reboot();
+  event_log("Settings updated");
+}
+
 void setup() {
   Serial.begin(115200);
   // Keep the lamp off while HomeSpan and persistent settings initialize.
@@ -699,12 +727,12 @@ WiFiClient mqtt_transport;
 PubSubClient mqtt(mqtt_transport);
 char device_id[24], ap_name[32], admin_password[17], pairing_code[9];
 bool homekit_started=false, ap_active=false, mdns_started=false, fs_ready=false;
-bool network_was_connected=false, reboot_pending=false, ota_upload=false, ota_failed=false;
+bool network_was_connected=false, ota_upload=false, ota_failed=false;
 bool archive_loaded=false, watchdog_ready=false, save_pending=false, storage_ready=false;
 bool ota_verified=false, ota_marker_found=false;
 size_t ota_marker_matched=0;
 uint32_t config_revision=1;
-uint32_t reboot_ms=0, disconnected_ms=0, connected_ms=0, archive_ms=0, mqtt_ms=0, mqtt_publish_ms=0;
+uint32_t disconnected_ms=0, connected_ms=0, archive_ms=0, mqtt_ms=0, mqtt_publish_ms=0;
 uint32_t homekit_ms=0, health_ms=0, access_ms=0;
 bool time_backfilled=false;
 String last_network_error;
@@ -726,7 +754,6 @@ bool save_settings() {
   if (saved) ++config_revision;
   return saved;
 }
-void schedule_reboot() { reboot_pending=true; reboot_ms=millis(); }
 
 struct HomeLed : Service::Switch {
   HomeLed() {
@@ -977,18 +1004,6 @@ bool request_json(JsonDocument& document) {
   if (web.arg("plain").length()>8192) { api_error(413,"Request too large"); return false; }
   if (deserializeJson(document,web.arg("plain")) || !document.is<JsonObject>()) { api_error(400,"Expected a JSON object"); return false; }
   return true;
-}
-void apply_runtime_settings(const Settings& previous) {
-  if (previous.wifi_tx_dbm!=cfg.wifi_tx_dbm && WiFi.getMode()!=WIFI_OFF) WiFi.setTxPower(static_cast<wifi_power_t>(lroundf(cfg.wifi_tx_dbm*4)));
-  preview_led_brightness=preview_oled_brightness=-1;
-  led.band=-1; light.pending=false; analysis.alarm_pending=analysis.alarm=false; previous_contrast=-1; display_dirty=true;
-  const bool sensor_changed=previous.eco!=cfg.eco || previous.sensor_override!=cfg.sensor_override || previous.asc!=cfg.asc ||
-    previous.temperature_offset!=cfg.temperature_offset || previous.altitude!=cfg.altitude || previous.pressure_pa!=cfg.pressure_pa;
-  if (sensor_changed) { sensor.valid=false; sensor.phase=SensorPhase::retry; sensor.phase_ms=millis()-SENSOR_RETRY_MS; }
-  if (previous.wifi_enabled!=cfg.wifi_enabled || strcmp(previous.ssid,cfg.ssid) || strcmp(previous.wifi_password,cfg.wifi_password) || previous.homekit!=cfg.homekit ||
-      strcmp(previous.timezone,cfg.timezone) || previous.mqtt_enabled!=cfg.mqtt_enabled || strcmp(previous.mqtt_host,cfg.mqtt_host) ||
-      strcmp(previous.mqtt_user,cfg.mqtt_user) || strcmp(previous.mqtt_password,cfg.mqtt_password) || previous.mqtt_port!=cfg.mqtt_port) schedule_reboot();
-  event_log("Settings updated");
 }
 void handle_settings() {
   if (!authorized(true)) return;
@@ -1295,7 +1310,7 @@ void platform_loop() {
     }
     boot_validated=true; // A first serial-flashed image has no previous OTA image to restore.
   }
-  if (reboot_pending && elapsed(now,reboot_ms,1500)) {
+  if (reboot_due()) {
     if (mqtt.connected()) { mqtt.publish((mqtt_base()+"/availability").c_str(),"offline",true); mqtt.disconnect(); }
     archive_history(); ESP.restart();
   }

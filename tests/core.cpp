@@ -74,6 +74,33 @@ int main(int argc,char**) {
   adc_value=0;clock_ms=100;update_light(clock_ms);assert(light.covered);
   adc_value=100;clock_ms=600;update_light(clock_ms);assert(screen_page==1&&!light.covered);
   light.night=true;screen_page=0;adc_value=0;clock_ms=700;update_light(clock_ms);assert(!light.covered&&screen_page==0);
+  // Saving unrelated settings must preserve both phases of confirmation.
+  reset(); cfg.alarm_seconds=5; sample(1000,1600); tick(1000);
+  Settings before=cfg; cfg.oled_day--; apply_runtime_settings(before);
+  assert(analysis.alarm_pending && analysis.alarm_ms==1000);
+  sample(6000,1600); tick(6000); assert(analysis.alarm);
+  before=cfg; cfg.dark_adc++; apply_runtime_settings(before);
+  assert(analysis.alarm);
+  before=cfg; cfg.alarm_ppm=1700; apply_runtime_settings(before);
+  assert(!analysis.alarm && !analysis.alarm_pending);
+
+  reset(); analysis.vent_active=true; analysis.vent_ms=1000;
+  sample(1000,790); tick(1000); sample(60000,690); tick(60000);
+  before=cfg; cfg.vent_target=700; apply_runtime_settings(before);
+  tick(61000);
+  assert(analysis.vent_active && analysis.vent_below_ms==61000);
+  sample(120000,690); tick(120000); assert(analysis.vent_active);
+  tick(121000); assert(analysis.vent_done);
+
+  // An HTTP handler can schedule a reboot after the cycle began.
+  clock_ms=1001; schedule_reboot();
+  assert(!reboot_due());
+  clock_ms=2500; assert(!reboot_due());
+  clock_ms=2501; assert(reboot_due());
+  clock_ms=UINT32_MAX-999; schedule_reboot();
+  clock_ms=499; assert(!reboot_due());
+  clock_ms=500; assert(reboot_due());
+
   // Stable alarm, hysteresis, invalid data reset, and no stale ventilation success.
   reset();cfg.alarm_seconds=5;sample(1000,1600);tick(1000);assert(!analysis.alarm);
   sample(5999,1600);tick(5999);assert(!analysis.alarm);
