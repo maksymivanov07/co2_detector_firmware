@@ -1,10 +1,49 @@
 #include <assert.h>
 #include <iostream>
+// Exercise the actual history handler with a collecting HTTP client.
+struct HistoryHttp {
+  std::string key, value, body;
+  size_t length=0;
+  int code=0;
+  bool hasArg(const char* name) const { return key==name; }
+  std::string arg(const char*) const { return value; }
+  HistoryHttp& client() { return *this; }
+  bool connected() const { return true; }
+  void setContentLength(size_t n) { length=n; }
+  void sendHeader(const char*,const char*) {}
+  void send(int status,const char*,const char*) { code=status; body.clear(); }
+  void sendContent(const char* data) { body+=data; }
+} web;
+uint32_t boot_id=17;
+bool authorized() { return true; }
+void api_error(int code,const char*) { web.code=code; }
+#include "history_handler.h"
+
+void test_history_http() {
+  HistoryRecord row;
+  row.valid=1;row.co2=846;row.temperature=2340;row.humidity=4620;
+  for(int i=1;i<=1440;i++){
+    row.epoch=1797200000+i*60;row.uptime_minute=i;append_history(row);
+  }
+  web.key="snapshot";web.value="17:0:1440";handle_history(false);
+  assert(web.code==200 && web.length==web.body.size() && web.length==50734);
+  const size_t full=web.length;
+  web.key="cursor";web.value="17:0:1439";handle_history(false);
+  assert(web.code==200 && web.length==web.body.size());
+  assert(web.body=="[[1797286400,1440,846,23.40,46.20,0]]");
+  std::cout<<"History bytes: "<<full<<" full, "<<web.length<<" incremental"<<std::endl;
+  append_history(HistoryRecord{});handle_history(false);assert(web.code==409);
+  web.value="17:0:1440";handle_history(false);
+  assert(web.body=="[[0,0,null,null,null,0]]" && web.length==web.body.size());
+  ++history_generation;handle_history(false);assert(web.code==409);
+  web.key.clear();handle_history(false);assert(web.code==200 && web.length==web.body.size());
+  handle_history(true);assert(web.code==200 && web.length==web.body.size() && web.body.find("epoch,")==0);
+}
 void reset() {
   cfg=Settings{}; sensor=SensorState{}; light=LightState{}; led=LedState{};
   minute_state=MinuteState{}; analysis=AnalysisState{}; calibration=CalibrationState{}; optical=OpticalTest{};
-  night_stats=last_night=PeriodStats{}; history_head=history_count=0;
-  scd4x=SensirionI2cScd4x{}; Wire.error=0; Wire.response_count=0; clock_ms=0; uptime_ms=0; display_dirty=false;
+  night_stats=last_night=lifetime_stats=PeriodStats{}; reports=NightReports{}; history_head=history_count=0; history_seq=history_generation=0;
+  scd4x=SensirionI2cScd4x{}; Wire.error=0; Wire.response_count=0; clock_ms=0; uptime_ms=0; display_dirty=false; reboot_pending=false;
 }
 void sample(uint32_t t,uint16_t co2) {
   clock_ms=t; sensor.valid=true; sensor.phase=SensorPhase::measuring;
@@ -17,6 +56,7 @@ bool patch(const char* json) {
 }
 int main(int argc,char**) {
   if(argc>1){JsonDocument d;settings_json(d.to<JsonObject>(),false);serializeJson(d,std::cout);return 0;}
+  test_history_http();
   reset(); adc_value=2219; setup(); assert(light.night && light.filtered==2219);
   clock_ms=999; update_sensor(clock_ms); assert(scd4x.starts==0);
   clock_ms=1000; update_sensor(clock_ms); assert(sensor.phase==SensorPhase::stopping);
@@ -74,6 +114,28 @@ int main(int argc,char**) {
   adc_value=0;clock_ms=100;update_light(clock_ms);assert(light.covered);
   adc_value=100;clock_ms=600;update_light(clock_ms);assert(screen_page==1&&!light.covered);
   light.night=true;screen_page=0;adc_value=0;clock_ms=700;update_light(clock_ms);assert(!light.covered&&screen_page==0);
+  // Runtime updates only invalidate state owned by the changed settings.
+  {
+    reset(); sample(1000,1005); led.band=2; light.pending=light.covered=true;
+    preview_led_brightness=90; preview_oled_brightness=70; previous_contrast=70;
+    Settings old=cfg; cfg.oled_day--; apply_runtime_settings(old);
+    assert(led.band==2 && light.pending && light.covered && preview_led_brightness==90);
+    assert(preview_oled_brightness==-1 && sensor.valid && !reboot_pending);
+    previous_contrast=100; preview_oled_brightness=80; display_dirty=false;
+    old=cfg; cfg.led_day--; apply_runtime_settings(old);
+    assert(preview_led_brightness==-1 && preview_oled_brightness==80);
+    assert(led.band==2 && previous_contrast==100 && !display_dirty && light.pending);
+    old=cfg; cfg.colors[2][0]--; apply_runtime_settings(old);
+    assert(led.band==2 && light.pending);
+    old=cfg; cfg.thresholds[2]++; apply_runtime_settings(old);
+    assert(led.band==-1 && light.pending);
+    led.band=2; old=cfg; cfg.dark_adc++; apply_runtime_settings(old);
+    assert(!light.pending && !light.covered && led.band==2 && sensor.valid);
+    old=cfg; cfg.eco=!cfg.eco; apply_runtime_settings(old);
+    assert(!sensor.valid && sensor.phase==SensorPhase::retry && !reboot_pending);
+    old=cfg; cfg.mqtt_port++; apply_runtime_settings(old);
+    assert(reboot_pending); reboot_pending=false; preview_oled_brightness=-1;
+  }
   // Saving unrelated settings must preserve both phases of confirmation.
   reset(); cfg.alarm_seconds=5; sample(1000,1600); tick(1000);
   Settings before=cfg; cfg.oled_day--; apply_runtime_settings(before);
@@ -115,6 +177,17 @@ int main(int argc,char**) {
   reset();light.night=true;sample(1000,1600);tick(1000);sample(2000,800);tick(2000);
   assert(night_stats.seconds==2&&night_stats.sum==2400&&night_stats.above_seconds==1);
   light.night=false;tick(3000);assert(last_night.seconds==2&&!analysis.night_active);
+  assert(lifetime_stats.seconds==3 && lifetime_stats.sum==3200);
+  assert(reports.count==1 && recent_nights().sum==2400);
+  sensor.valid=false;light.night=true;tick(4000);light.night=false;tick(5000);
+  assert(reports.count==1 && last_night.seconds==2 && lifetime_stats.seconds==3);
+  for(int i=1;i<=7;++i){
+    light.night=true; sample(4000+i*2000,700+i);tick(clock_ms);
+    light.night=false;tick(clock_ms+1000);
+  }
+  const auto week=recent_nights();
+  assert(reports.count==7 && week.seconds==7 && week.sum==4928 && week.peak==707);
+  assert(week.above_seconds==0);
   // Minute aggregation, missing slots and ring wrap.
   reset();for(int i=1;i<=3;++i){sample(i*60000-1,600+i*20);on_sample(clock_ms);uptime_ms=i*60000;tick(i*60000);}
   assert(history_count==3&&analysis.trend_valid&&fabs(analysis.slope-20)<.01);
@@ -122,6 +195,23 @@ int main(int argc,char**) {
   sample(419999,800);on_sample(clock_ms);tick(420000);assert(history_count==7&&!history[6].valid);
   HistoryRecord r;r.valid=1;r.co2=800;for(int i=0;i<1500;++i)append_history(r);
   assert(history_count==HISTORY_SIZE);
+  assert(history_seq==1507);
+  // Stable five-minute slope, stale readings, reversals and interrupted ventilation.
+  reset();
+  for(int i=0;i<5;i++){r.co2=1000+20*i;append_history(r);}
+  compute_trend(); minute_state.last_ms=300000; sample(300000,1100);
+  assert(alarm_eta_minutes(clock_ms)==20 && !vent_eta_minutes(clock_ms));
+  assert(!alarm_eta_minutes(clock_ms+stale_ms()));
+  cfg.alarm_ppm=4000;assert(!alarm_eta_minutes(clock_ms));cfg.alarm_ppm=1500;
+  analysis.suspicious=true;assert(!alarm_eta_minutes(clock_ms));analysis.suspicious=false;
+  r.co2=1030;append_history(r);compute_trend();assert(!alarm_eta_minutes(clock_ms));
+  reset();analysis.vent_active=true;
+  for(int i=0;i<5;i++){r.co2=1100-20*i;append_history(r);}
+  compute_trend();minute_state.last_ms=300000;sample(300000,1000);
+  assert(!alarm_eta_minutes(clock_ms) && vent_eta_minutes(clock_ms)==11);
+  analysis.vent_ms=60000;assert(!vent_eta_minutes(clock_ms));
+  analysis.vent_ms=0;r.valid=0;append_history(r);compute_trend();
+  assert(!vent_eta_minutes(clock_ms));
   // All-or-nothing config validation, unknown fields, nulls, array shape, passwords.
   reset();assert(patch("{\"led_day\":100,\"eco\":true}"));assert(cfg.led_day==100&&cfg.eco);
   assert(!patch("{\"led_day\":80,\"bright_adc\":1}"));assert(cfg.led_day==100);
@@ -143,5 +233,55 @@ int main(int argc,char**) {
   assert(!optical.active&&optical.stage==7&&!light.night);
   reset();cfg.oled_sleep=true;light.night=true;screen_awake=false;display_dirty=true;
   update_display(250);assert(display.sleeping);clock_ms=300;wake_display(0);update_display(500);assert(!display.sleeping);
+  reset(); assert(!cfg.classic_oled && !patch("{\"classic_oled\":1}"));
+  assert(!strcmp(cfg.language,"uk"));
+  assert(!patch(R"({"language":"de"})") && !patch(R"({"language":1})"));
+  sample(1000,2999);wake_display(6);update_display(1000);
+  assert(!strcmp(display.title,"ТЕМП."));
+  Settings ukrainian=cfg;
+  assert(patch(R"({"language":"en"})"));apply_runtime_settings(ukrainian);
+  assert(display_dirty && sensor.valid && !reboot_pending && screen_page==6);
+  update_display(1250);assert(!strcmp(display.title,"TEMP"));
+  reset();assert(patch(R"({"language":"en"})"));
+  sample(1000,2999);wake_display(0);update_display(1000);
+  assert(!strcmp(display.title,"CO2 PPM"));
+  update_display(5750);assert(rotating_metric==0);
+  update_display(6000);assert(!strcmp(display.title,"TEMP"));
+  update_display(11000);assert(!strcmp(display.title,"HUMIDITY"));
+  sample(16000,850);update_display(16000);assert(!strcmp(display.title,"CO2 PPM"));
+  wake_display(6);update_display(16250);update_display(22000);assert(!strcmp(display.title,"TEMP"));
+  sample(76000,850);update_display(76000);assert(screen_page==0&&!strcmp(display.title,"CO2 PPM"));
+  wake_display(7);update_display(76250);assert(!strcmp(display.title,"HUMIDITY"));
+  Settings modern=cfg;assert(patch("{\"classic_oled\":true}"));apply_runtime_settings(modern);
+  update_display(76500);assert(screen_page==0&&!strcmp(display.title,"CO2 ppm"));
+  JsonDocument saved;settings_json(saved.to<JsonObject>(),false);assert(saved["classic_oled"].as<bool>());assert(saved["language"]=="en");
+  reset();
+  assert(!cfg.co2_bars && !patch(R"({"co2_bars":1})"));
+  const float ts[]={13.9f,14,18,21,24,27,30.1f};
+  const int rhs[]={24,25,30,51,60,71};
+  for (int i=0;i<7;++i) {sensor.temperature=ts[i];assert(temperature_band()==i);}
+  for (int i=0;i<6;++i) {sensor.humidity=rhs[i];assert(humidity_band()==i);}
+  sensor.temperature=29;sensor.humidity=23;
+  draw_metric(1,0);assert(!strcmp(display.footer,"СПЕКОТНО"));
+  draw_metric(2,0);assert(!strcmp(display.footer,"ДУЖЕ СУХЕ ПОВІТРЯ"));
+  minute_state.last_ms=clock_ms;
+  HistoryRecord point;point.valid=1;
+  for (int i=0;i<5;++i) {
+    point.co2=800+i*50;point.temperature=i<2?2000:2020;point.humidity=i<2?5000:4900;
+    append_history(point);
+    if(i<4)assert(!climate_direction(true));
+  }
+  assert(climate_direction(true)==1 && climate_direction(false)==-1);
+  history[4].temperature--;history[4].humidity++;
+  assert(!climate_direction(true)&&!climate_direction(false));
+  display.clearBuffer();draw_history(60,54,8,40,72);
+  assert(!display.boxes && display.buffer[1]==4);
+  assert(patch(R"({"co2_bars":true})"));
+  display.clearBuffer();draw_history(60,54,8,40,72);
+  assert(display.boxes>5 && !display.buffer[1]);
+  history[4].temperature=1900;history[4].humidity=5300;
+  assert(climate_direction(true)==-1 && climate_direction(false)==1);
+  history[2].valid=0;
+  assert(!climate_direction(true)&&!climate_direction(false));
   puts("PASS: actual firmware state machines, eco timeout, recovery, CRC, night PWM, hysteresis, alarms, ventilation, history, settings validation, diagnostics and OLED sleep");
 }

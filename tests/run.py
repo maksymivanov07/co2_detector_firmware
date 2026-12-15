@@ -60,12 +60,19 @@ class SensirionI2cScd4x{public:
 ''')
     (work / 'U8g2lib.h').write_text(r'''
 #pragma once
-const int u8g2_font_6x12_tf=0,u8g2_font_logisoso24_tf=1,u8g2_font_logisoso42_tn=2,u8g2_font_logisoso32_tn=3,u8g2_font_8x13B_tf=4;
+const int u8g2_font_logisoso38_tn=5;
+enum { U8G2_DRAW_UPPER_LEFT=1,U8G2_DRAW_UPPER_RIGHT=2,U8G2_DRAW_LOWER_LEFT=4,U8G2_DRAW_LOWER_RIGHT=8 };
+const int u8g2_font_6x12_t_cyrillic=0,u8g2_font_logisoso24_tf=1,u8g2_font_logisoso42_tn=2,u8g2_font_logisoso32_tn=3,u8g2_font_8x13B_tf=4;
 class U8G2_SSD1306_128X64_NONAME_F_SW_I2C{public:
  uint8_t buffer[1024]={}; int frames=0,contrast=0; bool sleeping=false;
  U8G2_SSD1306_128X64_NONAME_F_SW_I2C(int,int,int,int){}
  void begin(){} void setContrast(int c){contrast=c;} void setPowerSave(int n){sleeping=n;}
- void clearBuffer(){memset(buffer,0,1024);} void setFont(int){} void drawStr(int,int,const char*){++buffer[0];}
+ const char* title=nullptr; const char* footer=nullptr; int boxes=0;
+ void clearBuffer(){memset(buffer,0,1024);title=nullptr;footer=nullptr;boxes=0;} void setFont(int){}
+ int getUTF8Width(const char* s){int w=0;while(*s){if((*s++&0xc0)!=0x80)w+=6;}return w;}
+ void drawUTF8(int,int y,const char* str){if(y==10)title=str;if(y==63)footer=str;++buffer[0];}
+ int getStrWidth(const char* s){return strlen(s)*21;} int getAscent(){return 38;}
+ void drawCircle(int,int,int,int=15){} void drawBox(int,int,int,int){++boxes;}
  void drawLine(int,int,int,int){++buffer[1];} uint8_t* getBufferPtr(){return buffer;}
  void updateDisplayArea(int,int,int,int){++frames;}
 };
@@ -74,6 +81,8 @@ class U8G2_SSD1306_128X64_NONAME_F_SW_I2C{public:
 #pragma once
 inline bool ledcAttach(int,int,int){return true;} inline bool ledcWrite(int,uint32_t){return true;}
 ''')
+    sketch = (root / 'CO_2_Detectior_v3.ino').read_text()
+    (work / 'history_handler.h').write_text(sketch[sketch.index('void handle_history(bool csv) {'):sketch.index('void handle_action() {')])
     (work / 'test.cpp').write_text('#define CO2_HOST_TEST\n#include "' + str(root / 'CO_2_Detectior_v3.ino') + '"\n' + (root / 'tests/core.cpp').read_text())
     subprocess.run(['c++','-std=c++17','-Wall','-Wextra','-Werror','-fsanitize=address,undefined',
                     '-I',str(work),'-I',str(json_root),str(work/'test.cpp'),'-o',str(work/'test')],check=True)

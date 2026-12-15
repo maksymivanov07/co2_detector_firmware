@@ -52,7 +52,8 @@ struct Settings {
   int thresholds[4] = {300,600,1000,1500};
   int co2_hysteresis = 25, alarm_ppm = 1500, alarm_seconds = 60;
   int vent_target = 800;
-  bool led_enabled = true, smooth_light = true, oled_sleep = false;
+  char language[3] = "uk";
+  bool led_enabled = true, smooth_light = true, oled_sleep = false, classic_oled = false, co2_bars = false;
   bool alarm_pulse = false, gesture = false, eco = false, archive = false;
   bool wifi_enabled = true, homekit = true, sensor_override = false, asc = true;
   float wifi_tx_dbm = 13.0f;
@@ -67,20 +68,7 @@ struct Settings {
 
 U8G2_SSD1306_128X64_NONAME_F_SW_I2C display(U8G2_R0, OLED_SCL, OLED_SDA, U8X8_PIN_NONE);
 SensirionI2cScd4x scd4x;
-enum class SensorPhase : uint8_t { retry, stopping, command_wait, measuring };
-enum class SensorCommand : uint8_t { none, self_test, recalibrate };
-struct SensorState {
-  SensorPhase phase = SensorPhase::retry;
-  SensorCommand command = SensorCommand::none;
-  uint32_t phase_ms = 0, poll_ms = 0, sample_ms = 0, failures = 0, restarts = 0;
-  uint16_t co2 = 0, reference = 0;
-  float temperature = 0, humidity = 0, offset = 0;
-  uint16_t altitude = 0, asc = 0;
-  uint64_t serial = 0;
-  uint8_t errors = 0;
-  bool valid = false;
-  char result[96] = "Not run";
-} sensor;
+#include "measurement_state.h"
 struct LightState {
   float filtered = 0, normalized = 0, brightness = 0;
   int raw = 0;
@@ -94,33 +82,6 @@ struct LedState {
   bool attached[3] = {false,false,false};
   int band = -1, preview = -1;
 } led;
-struct HistoryRecord {
-  uint32_t epoch = 0, uptime_minute = 0;
-  uint16_t co2 = 0;
-  int16_t temperature = 0;
-  uint16_t humidity = 0;
-  uint8_t night = 0, valid = 0;
-};
-HistoryRecord history[HISTORY_SIZE];
-uint16_t history_head = 0, history_count = 0;
-struct MinuteState {
-  uint32_t last_ms = 0, count = 0, co2_sum = 0;
-  float temperature_sum = 0, humidity_sum = 0;
-} minute_state;
-struct PeriodStats {
-  uint64_t sum = 0;
-  uint32_t seconds = 0, above_seconds = 0;
-  uint16_t peak = 0;
-} night_stats, last_night;
-struct AnalysisState {
-  bool alarm = false, alarm_pending = false, low_pending = false, suspicious = false;
-  bool night_active = false, vent_active = false, vent_done = false, vent_pending = false;
-  uint32_t alarm_ms = 0, low_ms = 0, tick_ms = 0, vent_ms = 0, vent_below_ms = 0;
-  uint32_t vent_seconds = 0;
-  uint16_t vent_start = 0, vent_current = 0, peak = 0;
-  float slope = 0;
-  bool trend_valid = false;
-} analysis;
 struct CalibrationState {
   bool active = false, dark_ready = false, bright_ready = false;
   int stage = 0, count = 0, minimum = 4095, maximum = 0;
@@ -141,6 +102,7 @@ uint8_t event_head = 0, event_count = 0;
 bool display_dirty = true;
 uint32_t display_ms = 0, log_ms = 0, screen_ms = 0, wake_ms = 0, brightness_preview_ms = 0;
 int preview_led_brightness = -1, preview_oled_brightness = -1;
+int rotating_metric = 0;
 int screen_page = 0, previous_contrast = -1;
 bool screen_awake = false, display_sleeping = false;
 uint64_t uptime_ms = 0;
@@ -175,6 +137,7 @@ void event_log(const char* message) {
   Serial.println(message);
 }
 void wake_display(int page) {
+  rotating_metric = 0;
   screen_page = page;
   screen_ms = wake_ms = millis();
   screen_awake = true;
@@ -186,7 +149,7 @@ void settings_json(JsonObject out, bool secrets) {
 #define OUT(name) out[#name] = cfg.name
   OUT(dark_adc); OUT(bright_adc); OUT(light_low); OUT(light_high); OUT(gamma);
   OUT(led_day); OUT(led_night); OUT(oled_day); OUT(oled_night); OUT(led_enabled);
-  OUT(smooth_light); OUT(oled_sleep); OUT(alarm_pulse); OUT(gesture); OUT(eco); OUT(archive);
+  OUT(language); OUT(smooth_light); OUT(oled_sleep); OUT(classic_oled); OUT(co2_bars); OUT(alarm_pulse); OUT(gesture); OUT(eco); OUT(archive);
   OUT(co2_hysteresis); OUT(alarm_ppm); OUT(alarm_seconds); OUT(vent_target);
   OUT(wifi_tx_dbm); OUT(wifi_enabled); OUT(homekit); OUT(sensor_override); OUT(asc); OUT(temperature_offset); OUT(altitude); OUT(pressure_pa);
   OUT(timezone); OUT(ssid); OUT(mqtt_enabled); OUT(mqtt_host); OUT(mqtt_user); OUT(mqtt_port);
@@ -214,6 +177,8 @@ bool apply_settings(JsonObjectConst input, char* error, size_t size) {
 #define FLOATING(name,lo,hi) if (input[#name].is<JsonVariantConst>()) { if (!input[#name].is<float>() || !isfinite(input[#name].as<float>()) || input[#name].as<float>() < lo || input[#name].as<float>() > hi) return fail(#name); next.name = input[#name].as<float>(); }
 #define BOOLEAN(name) if (input[#name].is<JsonVariantConst>()) { if (!input[#name].is<bool>()) return fail(#name); next.name = input[#name].as<bool>(); }
 #define TEXT(name) if (input[#name].is<JsonVariantConst>()) { if (!input[#name].is<const char*>()) return fail(#name); const char* s = input[#name]; if (strlen(s) >= sizeof(next.name)) return fail(#name); for (const char* p=s; *p; ++p) if (static_cast<unsigned char>(*p)<32) return fail(#name); strcpy(next.name,s); }
+  TEXT(language);
+  if (strcmp(next.language,"uk") && strcmp(next.language,"en")) return fail("language");
   INTEGER(schema,1,1); INTEGER(dark_adc,0,4094); INTEGER(bright_adc,1,4095);
   FLOATING(light_low,0.01f,0.95f); FLOATING(light_high,0.05f,0.99f); FLOATING(gamma,1.0f,3.0f);
   INTEGER(led_day,0,255); INTEGER(led_night,0,255); INTEGER(oled_day,0,255); INTEGER(oled_night,0,255);
@@ -221,7 +186,7 @@ bool apply_settings(JsonObjectConst input, char* error, size_t size) {
   INTEGER(vent_target,400,2000); INTEGER(altitude,0,3000); INTEGER(pressure_pa,0,120000);
   FLOATING(wifi_tx_dbm,8.5f,19.5f);
   FLOATING(temperature_offset,0.0f,20.0f); INTEGER(mqtt_port,1,65535);
-  BOOLEAN(led_enabled); BOOLEAN(smooth_light); BOOLEAN(oled_sleep); BOOLEAN(alarm_pulse);
+  BOOLEAN(led_enabled); BOOLEAN(smooth_light); BOOLEAN(oled_sleep); BOOLEAN(classic_oled); BOOLEAN(co2_bars); BOOLEAN(alarm_pulse);
   BOOLEAN(gesture); BOOLEAN(eco); BOOLEAN(archive); BOOLEAN(wifi_enabled); BOOLEAN(homekit); BOOLEAN(sensor_override); BOOLEAN(asc); BOOLEAN(mqtt_enabled);
   TEXT(timezone); TEXT(ssid); TEXT(wifi_password); TEXT(mqtt_host); TEXT(mqtt_user); TEXT(mqtt_password);
 #undef INTEGER
@@ -347,12 +312,8 @@ int send_sensor_command(uint16_t command, bool argument=false, uint16_t value=0)
   if (argument) { Wire.write(value>>8); Wire.write(value&255); Wire.write(scd_crc(value)); }
   return Wire.endTransmission();
 }
-void on_sample(uint32_t now) {
-  ++minute_state.count; minute_state.co2_sum+=sensor.co2;
-  minute_state.temperature_sum+=sensor.temperature; minute_state.humidity_sum+=sensor.humidity;
-  analysis.peak=max(analysis.peak,sensor.co2);
-  (void)now;
-}
+#include "analytics.h"
+
 void update_sensor(uint32_t now) {
   if (sensor.phase==SensorPhase::retry) {
     if (!elapsed(now,sensor.phase_ms,SENSOR_RETRY_MS)) return;
@@ -414,77 +375,6 @@ void update_sensor(uint32_t now) {
   on_sample(now); display_dirty=true;
 }
 
-void compute_trend() {
-  // Linear regression of the last five one-minute slots; no bridging missing data.
-  analysis.trend_valid=false; analysis.slope=0;
-  if (history_count<3) return;
-  double sx=0,sy=0,sxx=0,sxy=0; int n=0;
-  for (int back=min(static_cast<int>(history_count),5)-1;back>=0;--back) {
-    const HistoryRecord& r=history[(history_head+HISTORY_SIZE-1-back)%HISTORY_SIZE];
-    if (!r.valid) { sx=sy=sxx=sxy=0; n=0; continue; }
-    double x=-back; sx+=x; sy+=r.co2; sxx+=x*x; sxy+=x*r.co2; ++n;
-  }
-  const double denominator=n*sxx-sx*sx;
-  if (n>=3 && denominator>0) { analysis.slope=(n*sxy-sx*sy)/denominator; analysis.trend_valid=true; }
-}
-void append_history(const HistoryRecord& record) {
-  history[history_head]=record; history_head=(history_head+1)%HISTORY_SIZE;
-  if (history_count<HISTORY_SIZE) ++history_count;
-}
-void update_analytics(uint32_t now) {
-  if (elapsed(now,minute_state.last_ms,60000)) {
-    const uint32_t slots=(now-minute_state.last_ms)/60000;
-    // A long blocked interval must become gaps, not a falsely continuous chart.
-    for (uint32_t i=1;i<min(slots,static_cast<uint32_t>(HISTORY_SIZE));++i) {
-      HistoryRecord gap; gap.uptime_minute=uptime_ms/60000-(slots-i); append_history(gap);
-    }
-    HistoryRecord record; record.epoch=epoch_now(); record.uptime_minute=uptime_ms/60000; record.night=light.night;
-    if (minute_state.count && slots==1) {
-      record.valid=1; record.co2=minute_state.co2_sum/minute_state.count;
-      record.temperature=lroundf(minute_state.temperature_sum/minute_state.count*100);
-      record.humidity=lroundf(minute_state.humidity_sum/minute_state.count*100);
-    }
-    append_history(record); minute_state=MinuteState{}; minute_state.last_ms=now;
-    compute_trend(); display_dirty=true;
-  }
-  if (!elapsed(now,analysis.tick_ms,1000)) return;
-  display_dirty=true;
-  uint32_t seconds=min((now-analysis.tick_ms)/1000,static_cast<uint32_t>(2)); analysis.tick_ms=now;
-  const bool fresh=sample_fresh(now);
-  if (light.night && !analysis.night_active) { night_stats=PeriodStats{}; analysis.night_active=true; }
-  if (!light.night && analysis.night_active) { last_night=night_stats; analysis.night_active=false; event_log("Night summary ready"); }
-  if (analysis.night_active && fresh) {
-    night_stats.sum+=static_cast<uint64_t>(sensor.co2)*seconds; night_stats.seconds+=seconds;
-    if (sensor.co2>=cfg.alarm_ppm) night_stats.above_seconds+=seconds;
-    night_stats.peak=max(night_stats.peak,sensor.co2);
-  }
-  if (!fresh) { analysis.alarm=analysis.alarm_pending=analysis.low_pending=analysis.suspicious=false; analysis.vent_pending=false; }
-  else {
-    if (sensor.co2>=cfg.alarm_ppm) {
-      if (!analysis.alarm_pending) { analysis.alarm_pending=true; analysis.alarm_ms=now; }
-      if (!analysis.alarm && elapsed(now,analysis.alarm_ms,cfg.alarm_seconds*1000UL)) { analysis.alarm=true; event_log("CO2 threshold exceeded persistently"); }
-    } else {
-      analysis.alarm_pending=false;
-      if (sensor.co2<cfg.alarm_ppm-cfg.co2_hysteresis) analysis.alarm=false;
-    }
-    if (sensor.co2<300) {
-      if (!analysis.low_pending) { analysis.low_pending=true; analysis.low_ms=now; }
-      if (elapsed(now,analysis.low_ms,120000)) analysis.suspicious=true;
-    } else analysis.low_pending=analysis.suspicious=false;
-  }
-  if (analysis.vent_active) {
-    analysis.vent_seconds=(now-analysis.vent_ms)/1000;
-    if (fresh) {
-      analysis.vent_current=sensor.co2;
-      if (sensor.co2<=cfg.vent_target) {
-        if (!analysis.vent_pending) { analysis.vent_pending=true; analysis.vent_below_ms=now; }
-        if (elapsed(now,analysis.vent_below_ms,60000)) { analysis.vent_active=false; analysis.vent_done=true; event_log("Ventilation target maintained for 60s"); }
-      } else analysis.vent_pending=false;
-    }
-    if (analysis.vent_seconds>=86400) { analysis.vent_active=false; event_log("Ventilation session ended after 24h"); }
-  }
-}
-
 int co2_band(uint16_t co2) {
   if (co2<cfg.thresholds[0]) return 0;
   for (int i=1;i<4;++i) if (co2<=cfg.thresholds[i]) return i;
@@ -519,21 +409,40 @@ void update_led(uint32_t now) {
     }
   }
 }
-void draw_history(int count, int y, int height) {
+void draw_history(int count, int y, int height, int left, int span) {
   count=min(count,static_cast<int>(history_count));
   if (count<2) return;
-  uint16_t low=65535,high=0;
+  int low=65536,high=-65536;
   for (int i=0;i<count;++i) {
     const HistoryRecord& r=history[(history_head+HISTORY_SIZE-count+i)%HISTORY_SIZE];
-    if (r.valid) { low=min(low,r.co2); high=max(high,r.co2); }
+    if (r.valid) { int value=static_cast<int>(r.co2); low=min(low,value); high=max(high,value); }
   }
-  if (!high) return;
+  if (low>high) return;
   const int range=max(100,static_cast<int>(high-low));
+  if (cfg.co2_bars) {
+    // Keep peaks visible when several minutes share a column.
+    const int bars=min(count,(span+1)/(height==8?5:2));
+    for (int b=0;b<bars;++b) {
+      int peak=-1;
+      for (int i=b*count/bars;i<(b+1)*count/bars;++i) {
+        const auto& r=history[(history_head+HISTORY_SIZE-count+i)%HISTORY_SIZE];
+        if (r.valid) peak=max(peak,static_cast<int>(r.co2));
+      }
+      if (peak<0) continue;
+      const int x=b*(span+1)/bars;
+      const int h=1+(peak-low)*(height-1)/range;
+      const int width=(b+1)*(span+1)/bars-x-1;
+      if (height==8) {
+        for (int row=0;row<h;row+=2) display.drawBox(left+x,y+height-1-row,width,1);
+      } else display.drawBox(left+x,y+height-h,width,h);
+    }
+    return;
+  }
   int last_x=-1,last_y=0;
   for (int i=0;i<count;++i) {
     const HistoryRecord& r=history[(history_head+HISTORY_SIZE-count+i)%HISTORY_SIZE];
     if (!r.valid) { last_x=-1; continue; }
-    int x=i*124/(count-1)+1,py=y+height-1-(r.co2-low)*(height-1)/range;
+    int x=left+i*span/(count-1),py=y+height-1-(static_cast<int>(r.co2)-low)*(height-1)/range;
     if (last_x>=0) display.drawLine(last_x,last_y,x,py);
     last_x=x; last_y=py;
   }
@@ -556,10 +465,79 @@ void draw_status_icons() {
   if (state==0) display.drawLine(89,10,103,0);
   else draw_icon(110,1,state==3?house:state==2?phone:waiting,8,8);
 }
+// Large monochrome units share the same 38-pixel cap height as the digits.
+void draw_unit(int x, int metric) {
+  if (metric==1) {
+    for (int r=5;r<=7;++r) display.drawCircle(x+7,21,r);
+    for (int r=11;r<=14;++r) {
+      display.drawCircle(x+33,28,r,U8G2_DRAW_UPPER_LEFT|U8G2_DRAW_UPPER_RIGHT);
+      display.drawCircle(x+33,37,r,U8G2_DRAW_LOWER_LEFT|U8G2_DRAW_LOWER_RIGHT);
+    }
+    display.drawBox(x+19,28,4,10);
+  } else {
+    for (int r=5;r<=7;++r) {
+      display.drawCircle(x+7,21,r);
+      display.drawCircle(x+27,44,r);
+    }
+    for (int i=0;i<4;++i) display.drawLine(x+i,51,x+30+i,14);
+    for (int i=0;i<3;++i) {
+      display.drawLine(x+49,14+i,x+40+i,34);
+      display.drawLine(x+49,14+i,x+58-i,34);
+      display.drawLine(x+40+i,34,x+39+i,41);
+      display.drawLine(x+58-i,34,x+59-i,41);
+      display.drawCircle(x+49,41,10-i,U8G2_DRAW_LOWER_LEFT|U8G2_DRAW_LOWER_RIGHT);
+    }
+  }
+}
+inline const char* oled_text(const char* uk, const char* en) {
+  return cfg.language[0]=='e' ? en : uk;
+}
+void draw_direction(int x, int y, int direction) {
+  if (!direction) return;
+  const int tip=y-3*direction;
+  display.drawBox(x-1,direction>0?y:y-3,3,4);
+  for (int i=0;i<4;++i) display.drawBox(x-i,tip+i*direction,2*i+1,1);
+}
+void draw_metric(int metric, int shift) {
+  display.drawUTF8(shift+2,10,metric==0?"CO2 PPM":metric==1?oled_text("ТЕМП.","TEMP"):oled_text("ВОЛОГІСТЬ","HUMIDITY"));
+  draw_status_icons();
+  char line[12];
+  int value=metric==0 ? sensor.co2 : lroundf(metric==1?sensor.temperature:sensor.humidity);
+  snprintf(line,sizeof(line),"%d",value);
+  int available=metric==0?126:metric==1?72:62;
+  display.setFont(u8g2_font_logisoso38_tn);
+  if (display.getStrWidth(line)>available) display.setFont(u8g2_font_logisoso32_tn);
+  if (display.getStrWidth(line)>available) display.setFont(u8g2_font_logisoso24_tf);
+  int width=display.getStrWidth(line);
+  int left=shift+1+(available-width)/2;
+  display.drawUTF8(left,33+display.getAscent()/2,line);
+  if (metric) draw_unit(shift+available+3,metric);
+  display.setFont(u8g2_font_6x12_t_cyrillic);
+  if (metric) {
+    static const char* const temp[][2]={
+      {"ХОЛОДНО","COLD"},{"ПРОХОЛОДНО","COOL"},{"СВІЖО","SLIGHTLY COOL"},
+      {"НЕЙТРАЛЬНО","NEUTRAL"},{"ТЕПЛО","WARM"},{"СПЕКОТНО","HOT"},{"ДУЖЕ СПЕКОТНО","VERY HOT"}
+    };
+    static const char* const rh[][2]={
+      {"ДУЖЕ СУХЕ ПОВІТРЯ","VERY DRY AIR"},{"СУХЕ ПОВІТРЯ","DRY AIR"},{"КОМФОРТНО","COMFORTABLE"},
+      {"ПОМІРНО ВОЛОГО","MODERATELY HUMID"},{"ВОЛОГО","HUMID"},{"ДУЖЕ ВОЛОГО","VERY HUMID"}
+    };
+    const auto& labels=metric==1?temp[temperature_band()]:rh[humidity_band()];
+    display.drawUTF8(shift+2,63,oled_text(labels[0],labels[1]));
+    draw_direction(shift+119,59,climate_direction(metric==1));
+    return;
+  }
+  const char* label=analysis.suspicious?oled_text("ПЕРЕВІР CO2","CHECK CO2"):analysis.alarm?oled_text("ПРОВІТРИ","VENTILATE"):oled_text("ТРЕНД:","TREND:");
+  display.drawUTF8(shift+2,63,label);
+  int start=shift+4+display.getUTF8Width(label);
+  const int direction=!analysis.trend_valid?0:analysis.slope>10?1:analysis.slope < -10?-1:0;
+  draw_history(60,54,8,start,shift+(direction?112:124)-start);
+  draw_direction(shift+119,59,direction);
+}
 void update_display(uint32_t now) {
   if (!elapsed(now,display_ms,DISPLAY_MS)) return;
   display_ms=now;
-  if (screen_awake && elapsed(now,wake_ms,60000)) { screen_awake=false; screen_page=0; display_dirty=true; }
+  if (screen_awake && elapsed(now,wake_ms,60000)) { screen_awake=false; screen_page=0; rotating_metric=0; screen_ms=now; display_dirty=true; }
   const bool sleeping=optical.active ? !(optical.stage==4||optical.stage==5) : cfg.oled_sleep && light.night && !screen_awake;
   if (sleeping!=display_sleeping) { display.setPowerSave(sleeping?1:0); display_sleeping=sleeping; display_dirty=true; }
   int contrast=optical.active ? cfg.oled_day : light.night ? cfg.oled_night : lroundf(cfg.oled_night+(cfg.oled_day-cfg.oled_night)*light.brightness);
@@ -567,52 +545,65 @@ void update_display(uint32_t now) {
   if (contrast!=previous_contrast) { display.setContrast(contrast); previous_contrast=contrast; }
   static uint32_t shift_ms=0;
   if (elapsed(now,shift_ms,60000)) { shift_ms=now; display_dirty=true; }
+  const bool rotating=!cfg.classic_oled && screen_page==0 && !sleeping && !optical.active && sample_fresh(now);
+  if (!rotating) {
+    rotating_metric=0;
+    screen_ms=now;
+  } else if (elapsed(now,screen_ms,5000)) {
+    rotating_metric=(rotating_metric+1)%3;
+    screen_ms=now;
+    display_dirty=true;
+  }
   if (!display_dirty || sleeping) return;
   display_dirty=false;
   uint8_t old_buffer[1024]; memcpy(old_buffer,display.getBufferPtr(),sizeof(old_buffer));
-  display.clearBuffer(); display.setFont(u8g2_font_6x12_tf);
+  display.clearBuffer(); display.setFont(u8g2_font_6x12_t_cyrillic);
   const int shift=(now/60000)%2;
   if (optical.active) {
-    display.drawStr(shift,12,"Optical test"); display.drawStr(shift,32,"Keep room light"); display.drawStr(shift,48,"unchanged");
+    display.drawUTF8(shift,12,oled_text("Тест освітлення","Optical test")); display.drawUTF8(shift,32,oled_text("Не змінюй світло","Keep room light")); display.drawUTF8(shift,48,oled_text("у кімнаті","unchanged"));
   } else if (screen_page==4) draw_network_screen();
   else if (screen_page==1 || screen_page==2) {
-    display.drawStr(shift,11,screen_page==1?"CO2 / last hour":"CO2 / last 24h");
-    draw_history(screen_page==1?60:HISTORY_SIZE,18,43);
+    display.drawUTF8(shift,11,screen_page==1?oled_text("CO2 / за годину","CO2 / last hour"):oled_text("CO2 / за добу","CO2 / last 24h"));
+    draw_history(screen_page==1?60:HISTORY_SIZE,18,43,1,124);
   } else if (screen_page==3) {
-    char line[32];
+    char line[48];
     if (analysis.vent_active || analysis.vent_done) {
-      display.drawStr(shift,11,analysis.vent_active?"Ventilation":"Ventilation done");
-      snprintf(line,sizeof(line),"%u -> %u ppm",analysis.vent_start,analysis.vent_current); display.drawStr(shift,32,line);
-      snprintf(line,sizeof(line),"%lu min / target %d",static_cast<unsigned long>(analysis.vent_seconds/60),cfg.vent_target); display.drawStr(shift,52,line);
+      display.drawUTF8(shift,11,analysis.vent_active?oled_text("Провітрювання","Ventilation"):oled_text("Провітрено","Ventilation done"));
+      snprintf(line,sizeof(line),"%u -> %u ppm",analysis.vent_start,analysis.vent_current); display.drawUTF8(shift,32,line);
+      snprintf(line,sizeof(line),oled_text("%lu хв / ціль %d","%lu min / target %d"),static_cast<unsigned long>(analysis.vent_seconds/60),cfg.vent_target); display.drawUTF8(shift,52,line);
     } else {
       const PeriodStats& stats=analysis.night_active?night_stats:last_night;
-      display.drawStr(shift,11,"Night summary");
-      snprintf(line,sizeof(line),"Avg %u  Max %u",stats.seconds?static_cast<unsigned>(stats.sum/stats.seconds):0,stats.peak); display.drawStr(shift,32,line);
-      snprintf(line,sizeof(line),"Above: %lu min",static_cast<unsigned long>(stats.above_seconds/60)); display.drawStr(shift,52,line);
+      display.drawUTF8(shift,11,oled_text("Підсумок ночі","Night summary"));
+      snprintf(line,sizeof(line),oled_text("Сер %u Макс %u","Avg %u  Max %u"),stats.seconds?static_cast<unsigned>(stats.sum/stats.seconds):0,stats.peak); display.drawUTF8(shift,32,line);
+      snprintf(line,sizeof(line),oled_text("Вище порога: %lu хв","Above: %lu min"),static_cast<unsigned long>(stats.above_seconds/60)); display.drawUTF8(shift,52,line);
     }
+  } else if (sample_fresh(now) && !cfg.classic_oled) {
+    draw_metric(screen_page>=5 ? screen_page-5 : rotating_metric,shift);
   } else if (sample_fresh(now)) {
-    display.drawStr(shift,10,"CO2 ppm");
+    display.drawUTF8(shift,10,"CO2 ppm");
     draw_status_icons();
-    char line[32]; snprintf(line,sizeof(line),"%u",sensor.co2);
+    char line[48]; snprintf(line,sizeof(line),"%u",sensor.co2);
     display.setFont(sensor.co2<1000?u8g2_font_logisoso42_tn:sensor.co2<10000?u8g2_font_logisoso32_tn:u8g2_font_logisoso24_tf);
-    display.drawStr(shift,53,line);
+    display.drawUTF8(shift,53,line);
     display.drawLine(82,15,82,52);
+    draw_direction(78,25,climate_direction(true));
+    draw_direction(78,45,climate_direction(false));
     display.setFont(u8g2_font_8x13B_tf);
     snprintf(line,sizeof(line),"%d",static_cast<int>(sensor.temperature));
-    display.drawStr(85,29,line);
+    display.drawUTF8(85,29,line);
     const int degree_x=85+strlen(line)*8+1;
     static const uint16_t degree[]={2,5,2}; draw_icon(degree_x,18,degree,3,3);
-    display.drawStr(degree_x+5,29,"C");
-    snprintf(line,sizeof(line),"%.0f%%",sensor.humidity); display.drawStr(85,49,line);
-    display.setFont(u8g2_font_6x12_tf);
-    const char* trend=!analysis.trend_valid?"WAIT":analysis.slope>10?"RISING":analysis.slope < -10?"FALLING":"STEADY";
-    const char* status=analysis.suspicious?"CHECK CO2":analysis.alarm?"VENTILATE":"CO2 trend";
-    display.drawStr(shift,63,status); display.drawStr(85,63,trend);
+    display.drawUTF8(degree_x+5,29,"C");
+    snprintf(line,sizeof(line),"%.0f%%",sensor.humidity); display.drawUTF8(85,49,line);
+    display.setFont(u8g2_font_6x12_t_cyrillic);
+    const char* trend=!analysis.trend_valid?oled_text("ЧЕКАЮ","WAIT"):analysis.slope>10?oled_text("РОСТЕ","RISING"):analysis.slope < -10?oled_text("СПАДАЄ","FALLING"):oled_text("СТАЛО","STEADY");
+    const char* status=analysis.suspicious?oled_text("ПЕРЕВІР CO2","CHECK CO2"):analysis.alarm?oled_text("ПРОВІТРИ","VENTILATE"):oled_text("Тренд CO2","CO2 trend");
+    display.drawUTF8(shift,63,status); display.drawUTF8(85,63,trend);
 
   } else {
-    display.drawStr(shift,11,"CO2 monitor");
-    display.drawStr(shift,32,sensor.command!=SensorCommand::none?"Sensor service...":sensor.phase==SensorPhase::retry?"Sensor unavailable":"Waiting for sample");
-    display.drawStr(shift,52,cfg.eco?"Eco: sample / 30s":"Sample / 5s");
+    display.drawUTF8(shift,11,oled_text("Монітор CO2","CO2 monitor"));
+    display.drawUTF8(shift,32,sensor.command!=SensorCommand::none?oled_text("Сервіс сенсора...","Sensor service..."):sensor.phase==SensorPhase::retry?oled_text("Сенсор недоступний","Sensor unavailable"):oled_text("Очікую вимір","Waiting for sample"));
+    display.drawUTF8(shift,52,cfg.eco?oled_text("Еко: вимір / 30 с","Eco: sample / 30s"):oled_text("Вимір / 5 с","Sample / 5s"));
   }
   // U8g2 full-buffer partial updates use 8x8 tiles. Only changed rows are sent.
   for (uint8_t row=0;row<8;++row) if (memcmp(old_buffer+row*128,display.getBufferPtr()+row*128,128)) display.updateDisplayArea(0,row,16,1);
@@ -626,23 +617,49 @@ bool reboot_due() {
   return reboot_pending && elapsed(millis(),reboot_ms,1500);
 }
 
-void apply_runtime_settings(const Settings& previous) {
-#ifndef CO2_HOST_TEST
-  if (previous.wifi_tx_dbm!=cfg.wifi_tx_dbm && WiFi.getMode()!=WIFI_OFF) WiFi.setTxPower(static_cast<wifi_power_t>(lroundf(cfg.wifi_tx_dbm*4)));
-#endif
-  preview_led_brightness=preview_oled_brightness=-1;
-  led.band=-1; light.pending=false; previous_contrast=-1; display_dirty=true;
+void apply_light_settings(const Settings& previous) {
+  const bool changed=previous.dark_adc!=cfg.dark_adc || previous.bright_adc!=cfg.bright_adc ||
+    previous.light_low!=cfg.light_low || previous.light_high!=cfg.light_high;
+  if (changed) light.pending=false;
+  if (changed || previous.gesture!=cfg.gesture) light.covered=false;
+}
+void apply_led_settings(const Settings& previous) {
+  if (previous.led_day!=cfg.led_day || previous.led_night!=cfg.led_night || previous.led_enabled!=cfg.led_enabled)
+    preview_led_brightness=-1;
+  if (previous.co2_hysteresis!=cfg.co2_hysteresis || memcmp(previous.thresholds,cfg.thresholds,sizeof(cfg.thresholds))) led.band=-1;
+}
+void apply_display_settings(const Settings& previous) {
+  if (previous.oled_day!=cfg.oled_day || previous.oled_night!=cfg.oled_night) preview_oled_brightness=-1;
+  if (previous.co2_bars!=cfg.co2_bars || strcmp(previous.language,cfg.language)) display_dirty=true;
+  if (previous.classic_oled!=cfg.classic_oled) wake_display(0);
+}
+void apply_analysis_settings(const Settings& previous) {
   if (previous.alarm_ppm!=cfg.alarm_ppm || previous.alarm_seconds!=cfg.alarm_seconds ||
       previous.co2_hysteresis!=cfg.co2_hysteresis) {
     analysis.alarm_pending=analysis.alarm=false;
   }
   if (previous.vent_target!=cfg.vent_target) analysis.vent_pending=false;
+}
+void apply_sensor_settings(const Settings& previous) {
   const bool sensor_changed=previous.eco!=cfg.eco || previous.sensor_override!=cfg.sensor_override || previous.asc!=cfg.asc ||
     previous.temperature_offset!=cfg.temperature_offset || previous.altitude!=cfg.altitude || previous.pressure_pa!=cfg.pressure_pa;
   if (sensor_changed) { sensor.valid=false; sensor.phase=SensorPhase::retry; sensor.phase_ms=millis()-SENSOR_RETRY_MS; }
+}
+void apply_network_settings(const Settings& previous) {
+#ifndef CO2_HOST_TEST
+  if (previous.wifi_tx_dbm!=cfg.wifi_tx_dbm && WiFi.getMode()!=WIFI_OFF) WiFi.setTxPower(static_cast<wifi_power_t>(lroundf(cfg.wifi_tx_dbm*4)));
+#endif
   if (previous.wifi_enabled!=cfg.wifi_enabled || strcmp(previous.ssid,cfg.ssid) || strcmp(previous.wifi_password,cfg.wifi_password) || previous.homekit!=cfg.homekit ||
       strcmp(previous.timezone,cfg.timezone) || previous.mqtt_enabled!=cfg.mqtt_enabled || strcmp(previous.mqtt_host,cfg.mqtt_host) ||
       strcmp(previous.mqtt_user,cfg.mqtt_user) || strcmp(previous.mqtt_password,cfg.mqtt_password) || previous.mqtt_port!=cfg.mqtt_port) schedule_reboot();
+}
+void apply_runtime_settings(const Settings& previous) {
+  apply_light_settings(previous);
+  apply_led_settings(previous);
+  apply_display_settings(previous);
+  apply_analysis_settings(previous);
+  apply_sensor_settings(previous);
+  apply_network_settings(previous);
   event_log("Settings updated");
 }
 
@@ -832,14 +849,14 @@ int network_icon_state() {
   return cfg.wifi_enabled?1:0;
 }
 void draw_network_screen() {
-  char line[32];
-  display.drawStr(0,10,ap_active?ap_name:"CO2 Monitor / Wi-Fi");
+  char line[48];
+  display.drawUTF8(0,10,ap_active?ap_name:"CO2 Monitor / Wi-Fi");
   String address=ap_active?WiFi.softAPIP().toString():WiFi.localIP().toString();
-  display.drawStr(0,23,address.c_str());
-  display.drawStr(0,36,"Login: admin");
-  snprintf(line,sizeof(line),"Pass: %s",admin_password); display.drawStr(0,49,line);
-  if (homekit_started) { snprintf(line,sizeof(line),"Home: %.3s-%.2s-%.3s",pairing_code,pairing_code+3,pairing_code+5); display.drawStr(0,62,line); }
-  else display.drawStr(0,62,"Open in phone browser");
+  display.drawUTF8(0,23,address.c_str());
+  display.drawUTF8(0,36,oled_text("Логін: admin","Login: admin"));
+  snprintf(line,sizeof(line),oled_text("Пароль: %s","Pass: %s"),admin_password); display.drawUTF8(0,49,line);
+  if (homekit_started) { snprintf(line,sizeof(line),oled_text("Дім: %.3s-%.2s-%.3s","Home: %.3s-%.2s-%.3s"),pairing_code,pairing_code+3,pairing_code+5); display.drawUTF8(0,62,line); }
+  else display.drawUTF8(0,62,oled_text("Відкрий у браузері","Open in phone browser"));
 }
 
 // History archive: two alternating snapshots with CRC, never format on mount failure.
@@ -893,6 +910,7 @@ void restore_archive() {
     if (!record.epoch) record.epoch=(end_minute-(uptime_ms/60000-record.uptime_minute))*60;
     insert(record);
   }
+  ++history_generation; history_seq=0;
   history_head=history_count=0;
   for (int i=first_used;i<HISTORY_SIZE;++i) {
     merged[i].epoch=(first_minute+i)*60;
@@ -943,6 +961,14 @@ void network_diagnostics_json(JsonObject out) {
 void status_json(JsonObject out) {
   network_diagnostics_json(out);
   const bool fresh=sample_fresh(millis());
+  out["language"]=cfg.language;
+  out["co2_bars"]=cfg.co2_bars;
+  if (fresh) {
+    out["temperature_band"]=temperature_band();
+    out["humidity_band"]=humidity_band();
+    out["temperature_direction"]=climate_direction(true);
+    out["humidity_direction"]=climate_direction(false);
+  }
   out["firmware_family"]=FIRMWARE_MARKER; out["config_revision"]=config_revision;
   out["version"]=FIRMWARE_VERSION; out["device_id"]=device_id; out["uptime_seconds"]=uptime_ms/1000;
   out["epoch"]=epoch_now(); out["fresh"]=fresh;
@@ -952,10 +978,19 @@ void status_json(JsonObject out) {
   out["night"]=light.night; out["adc"]=light.raw; out["filtered_adc"]=light.filtered; out["light"]=light.normalized;
   out["alarm"]=analysis.alarm; out["suspicious"]=analysis.suspicious;
   if (analysis.trend_valid && fresh) out["slope"]=analysis.slope; else out["slope"]=nullptr;
+  const uint32_t now=millis();
+  const int alarm_eta=alarm_eta_minutes(now), vent_eta=vent_eta_minutes(now);
+  out["alarm_target"]=cfg.alarm_ppm;
+  if (alarm_eta) out["alarm_eta_min"]=alarm_eta; else out["alarm_eta_min"]=nullptr;
   out["night_active"]=analysis.night_active;
   stats_json(out["night_stats"].to<JsonObject>(),analysis.night_active?night_stats:last_night);
+  stats_json(out["lifetime"].to<JsonObject>(),lifetime_stats);
+  JsonObject nights=out["recent_nights"].to<JsonObject>();
+  stats_json(nights,recent_nights()); nights["count"]=reports.count;
   JsonObject vent=out["vent"].to<JsonObject>(); vent["active"]=analysis.vent_active; vent["done"]=analysis.vent_done;
+  if (vent_eta) vent["eta_min"]=vent_eta; else vent["eta_min"]=nullptr;
   vent["start"]=analysis.vent_start; vent["current"]=analysis.vent_current; vent["seconds"]=analysis.vent_seconds;
+  out["history_seq"]=history_seq; out["history_generation"]=history_generation;
   out["history_count"]=history_count; out["led_enabled"]=cfg.led_enabled;
   out["wifi_tx_dbm"]=static_cast<int>(WiFi.getTxPower())/4.0f;
   out["previous_network_stage"]=previous_network_stage;
@@ -1018,6 +1053,15 @@ void handle_settings() {
 }
 void handle_history(bool csv) {
   if (!authorized()) return;
+  int first=0;
+  if (!csv && (web.hasArg("cursor") || web.hasArg("snapshot"))) {
+    const bool delta=web.hasArg("cursor");
+    char expected[40];
+    snprintf(expected,sizeof(expected),"%lu:%lu:%lu",static_cast<unsigned long>(boot_id),
+      static_cast<unsigned long>(history_generation),static_cast<unsigned long>(history_seq-(delta?1:0)));
+    if ((delta && !history_count) || web.arg(delta?"cursor":"snapshot")!=expected) { api_error(409,"History changed"); return; }
+    if (delta) first=history_count-1;
+  }
   const char* prefix=csv?"epoch,uptime_minute,co2_ppm,temperature_c,humidity_percent,night,valid\n":"[";
   char line[192];
   auto format_record=[&](int i) {
@@ -1026,18 +1070,18 @@ void handle_history(bool csv) {
       if (r.valid) snprintf(line,sizeof(line),"%lu,%lu,%u,%.2f,%.2f,%u,1\n",static_cast<unsigned long>(r.epoch),static_cast<unsigned long>(r.uptime_minute),r.co2,r.temperature/100.0,r.humidity/100.0,r.night);
       else snprintf(line,sizeof(line),"%lu,%lu,,,,%u,0\n",static_cast<unsigned long>(r.epoch),static_cast<unsigned long>(r.uptime_minute),r.night);
     } else {
-      if (r.valid) snprintf(line,sizeof(line),"%s[%lu,%lu,%u,%.2f,%.2f,%u]",i?",":"",static_cast<unsigned long>(r.epoch),static_cast<unsigned long>(r.uptime_minute),r.co2,r.temperature/100.0,r.humidity/100.0,r.night);
-      else snprintf(line,sizeof(line),"%s[%lu,%lu,null,null,null,%u]",i?",":"",static_cast<unsigned long>(r.epoch),static_cast<unsigned long>(r.uptime_minute),r.night);
+      if (r.valid) snprintf(line,sizeof(line),"%s[%lu,%lu,%u,%.2f,%.2f,%u]",i!=first?",":"",static_cast<unsigned long>(r.epoch),static_cast<unsigned long>(r.uptime_minute),r.co2,r.temperature/100.0,r.humidity/100.0,r.night);
+      else snprintf(line,sizeof(line),"%s[%lu,%lu,null,null,null,%u]",i!=first?",":"",static_cast<unsigned long>(r.epoch),static_cast<unsigned long>(r.uptime_minute),r.night);
     }
   };
   size_t length=strlen(prefix)+(csv?0:1);
-  for (int i=0;i<history_count;++i) { format_record(i); length+=strlen(line); }
+  for (int i=first;i<history_count;++i) { format_record(i); length+=strlen(line); }
   // Fixed length avoids WebServer's direct blocking chunk-footer writes.
   web.setContentLength(length);
   if (csv) web.sendHeader("Content-Disposition","attachment; filename=co2-history.csv");
   web.send(200,csv?"text/csv":"application/json","");
   web.sendContent(prefix);
-  for (int i=0;i<history_count && web.client().connected();++i) { format_record(i); web.sendContent(line); }
+  for (int i=first;i<history_count && web.client().connected();++i) { format_record(i); web.sendContent(line); }
   if (!csv && web.client().connected()) web.sendContent("]");
 }
 void handle_action() {
@@ -1047,7 +1091,7 @@ void handle_action() {
   const uint32_t now=millis();
   if (optical.active || calibration.active || sensor.command!=SensorCommand::none) { api_error(409,"A diagnostic procedure is already running"); return; }
   if (!strcmp(action,"screen")) {
-    if (!document["page"].is<int>() || document["page"].as<int>()<0 || document["page"].as<int>()>4) { api_error(400,"Page must be 0..4"); return; }
+    if (!document["page"].is<int>() || document["page"].as<int>()<0 || document["page"].as<int>()>(cfg.classic_oled?4:7)) { api_error(400,"Invalid OLED page"); return; }
     wake_display(document["page"]);
   } else if (!strcmp(action,"brightness_preview")) {
     int value=document["value"] | -1;
